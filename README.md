@@ -4,8 +4,7 @@ A small full-stack task manager and AWS learning project. The browser UI is buil
 
 ## Current project state
 
-The AWS resources were inspected on 2026-11-29 in `ap-southeast-2`. The ECS cluster is active with two frontend tasks and two backend tasks. The RDS instance is private and available. The public entry point is an HTTP Application Load Balancer. CloudFront and AWS WAF are **not currently present** in the project, so requests go directly to the ALB. RDS log groups exist, but RDS log exports and slow-query logging are not enabled yet.
-
+The deployed architecture described below was inspected on 2026-11-29. It is preserved as a rebuild reference; the AWS infrastructure was torn down on 2026-12-01. The CloudOps To-Do VPC, ECS services, ALB, RDS instance, bastion, VPC endpoints, CloudWatch dashboard, log groups, and deployment event rule have been removed. The final database snapshot is retained as described in [Rebuild checkpoint](#rebuild-checkpoint). CloudFront and AWS WAF were not created.
 ## Architecture
 
 ```mermaid
@@ -182,6 +181,30 @@ docker-compose.yml       Local frontend/backend/gateway stack
 - **GitHub OIDC `Not authorized to perform sts:AssumeRoleWithWebIdentity`:** check the role trust policy's GitHub OIDC provider, repository/environment `sub` condition, audience, and the workflow's `AWS_ROLE_FRONTEND` or `AWS_ROLE_BACKEND` value.
 - **A README-only merge does not deploy:** the workflows intentionally filter deploy jobs by frontend/backend source paths.
 
+## Rebuild checkpoint
+
+This section records the teardown state to make a later rebuild recoverable. The application source and GitHub repository remain intact.
+
+### AWS state after teardown (2026-12-01)
+
+- **Selected Region:** `ap-southeast-2`.
+- **Deleted:** VPC `vpc-0275fa3831dc0385d` (`10.0.0.0/16`), its three public and three private subnets across `ap-southeast-2a`, `2b`, and `2c`, Internet Gateway, custom route tables, and project security groups.
+- **Deleted:** ECS frontend/backend services (both scaled to zero first), task definition revisions, ECS cluster workload, internet-facing ALB and target groups, stopped bastion EC2, its EBS volumes, and project VPC endpoints.
+- **Deleted:** RDS DB instance `cloudops-todo-db`, DB subnet group, automated backups, and its RDS-managed master secret. CloudWatch dashboard `cloudops-todo-health`, project log groups, deployment EventBridge rule, and its log resource policy were removed.
+- **Retained database data:** final RDS snapshot `cloudops-todo-db-final-20261201`, verified `available` and encrypted. The snapshot uses the AWS-managed RDS KMS key in `ap-southeast-2`; it is independent of the project CloudWatch Logs key. Snapshot storage continues to incur charges while retained. Restore it with `aws rds restore-db-instance-from-db-snapshot` in `ap-southeast-2`, then attach a new DB subnet group and security group.
+- **Log encryption key:** customer-managed key `ca0239ac-66ac-4635-a5fe-5207b66cf694` was scheduled for deletion on 2026-12-08 after its log groups were deleted. Create a new key and log groups when rebuilding.
+- **Rebuild scaffolding retained:** empty ECR repositories `cloudops-todo-frontend` and `cloudops-todo-backend`, plus the task, execution, and GitHub OIDC deployment IAM roles. ECR image storage was cleared. These resources do not run compute; the GitHub Actions workflows still reference these repository and role names.
+- **Cross-project connection:** VPC peering `pcx-05c64f0019ae79d63` between the deleted app VPC and the separate `kube-microservice` VPC (`10.20.0.0/16`) was deleted with approval. The kube-microservice VPC and its resources were not deleted. Recreate the peering and the necessary reciprocal routes/security-group rules only if that integration is still needed. The other project's route table may need its stale peering route removed or replaced.
+- **Other resources left untouched:** the separate Aurora PostgreSQL DB `database-1-instance-1` and EIPs/ENIs associated with the kube-microservice VPC.
+
+### Rebuild outline
+
+1. Recreate the `cloudops-todo-vpc` network (`10.0.0.0/16`) with three public and three private subnets in the three selected Availability Zones. Add an Internet Gateway and public routes. Add private egress only if required; the old design used private ECR API/Docker, Secrets Manager, CloudWatch Logs, and S3 VPC endpoints.
+2. Restore the RDS final snapshot to a private DB instance. Recreate the DB subnet group and a DB security group that permits MySQL only from the backend task security group. Check the restored DB's secret and IAM permissions; do not put database credentials in source code.
+3. Recreate ECS Fargate cluster, task definitions and services from the preserved task roles and ECR repositories. Each task used 0.25 vCPU and 512 MiB, and each service had desired count 2 before teardown.
+4. Recreate the internet-facing HTTP ALB in public subnets, frontend/backend target groups, `/api/*` backend rule, and default frontend rule. The removed ALB had only HTTP on port 80; HTTPS requires a domain and ACM certificate. No CloudFront or WAF distribution existed at teardown.
+5. Recreate encrypted CloudWatch application/database log groups, retention policies, deployment event capture, and the `cloudops-todo-health` dashboard. RDS error/slow-query exports and slow-query parameter-group configuration had not been enabled before teardown.
+6. The GitHub workflows deploy only on pushes to `main` and depend on ECR repositories, task definitions, ECS services, OIDC roles, and GitHub environment variables. Recreate the deleted workload resources before merging source changes intended to deploy.
 ## Useful AWS documentation
 
 - [Amazon ECS service metrics](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/available-metrics.html)
